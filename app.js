@@ -69,6 +69,8 @@ const DEFAULT_SETTINGS = {
     losYourHeight: 2, // line of sight: your antenna height in metres
     losCurve: true, // line of sight: allow for the earth's curve
     liveGps: false, // true: keep following your position; false: take one reading
+    liveIntervalSeconds: 5, // how often Live checks your position (1 second to 5 minutes)
+    locationFormat: "coordinates", // how your location is shown: "coordinates" or "address"
     location: null, // { lat, lon, label, query }
     view: null, // { lat, lon, zoom }
 };
@@ -400,7 +402,8 @@ let statusMessage = "";
 let userLabel = ""; // text shown when you tap your own dot
 let userAccuracy = 0; // GPS accuracy in metres (0 = don't draw a circle)
 let nearestShown = []; // { km, station } for the stations the lines and labels are drawn to
-let geolocationWatchId = null;
+let gpsTimer = null; // the pause before Live asks for the next position
+let gpsRunId = 0; // changes whenever Live is stopped or restarted, so an old request can tell it is out of date
 let firstFixPending = true;
 let locationCandidates = [];
 let candidateSource = "";
@@ -412,6 +415,8 @@ const map = L.map("map", {
     touchRotate: true, // two-finger twist on a phone
     shiftKeyRotate: true, // Shift + drag on a computer
     rotateControl: false,
+    maxZoom: 22, // past what the map tiles show (they are stretched), for placing a point precisely
+    tapHold: true, // press and hold on iPhone and iPad opens the same menu as a right-click
 }).setView([-26, 134], 4);
 // If the plugin failed to load, the map still works but can't rotate
 const rotationSupported = typeof map.setBearing === "function";
@@ -421,10 +426,10 @@ const esriTiles = (service) =>
     `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/{z}/{y}/{x}`;
 
 const BASE_MAPS = {
-    "Streets (Esri)": L.tileLayer(esriTiles("World_Street_Map"), { maxZoom: 19, attribution: "Tiles &copy; Esri" }),
-    "Satellite (Esri)": L.tileLayer(esriTiles("World_Imagery"), { maxZoom: 19, attribution: "Tiles &copy; Esri" }),
+    "Streets (Esri)": L.tileLayer(esriTiles("World_Street_Map"), { maxZoom: 22, maxNativeZoom: 19, attribution: "Tiles &copy; Esri" }),
+    "Satellite (Esri)": L.tileLayer(esriTiles("World_Imagery"), { maxZoom: 22, maxNativeZoom: 19, attribution: "Tiles &copy; Esri" }),
     OpenStreetMap: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19, attribution: "&copy; OpenStreetMap contributors",
+        maxZoom: 22, maxNativeZoom: 19, attribution: "&copy; OpenStreetMap contributors",
     }),
 };
 
@@ -647,6 +652,76 @@ const FullscreenControl = L.Control.extend({
     },
 });
 new FullscreenControl().addTo(map);
+
+// ---------------------------------------------------------------------------
+// Lock. Keeps the map centred on your position, following it as Live updates it. Moving the map by hand
+// (dragging it, pinching, the mouse wheel, the arrow keys) unlocks it. Press the button again to unlock.
+// ---------------------------------------------------------------------------
+
+const LOCK_ICONS = {
+    locked:
+        '<svg viewBox="0 0 24 24" width="18" height="18" style="vertical-align:middle" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
+    unlocked:
+        '<svg viewBox="0 0 24 24" width="18" height="18" style="vertical-align:middle" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/></svg>',
+};
+let centreLocked = false;
+let lockLink = null;
+
+function updateLockButton() {
+    if (!lockLink) return;
+    const label = centreLocked ? "Unlock the map from my position" : "Lock the map to my position";
+    lockLink.innerHTML = centreLocked ? LOCK_ICONS.locked : LOCK_ICONS.unlocked;
+    lockLink.title = label;
+    lockLink.setAttribute("aria-label", label);
+    lockLink.setAttribute("aria-pressed", centreLocked);
+    lockLink.classList.toggle("lock-on", centreLocked);
+}
+
+function setCentreLock(on) {
+    if (on && !userPosition) {
+        statusMessage = "No position to lock to yet. Search, tap Find me or turn Live on first.";
+        drawStations(false);
+        return;
+    }
+    centreLocked = on;
+    updateLockButton();
+    if (on) map.setView(userPosition, map.getZoom());
+}
+
+// Called when your position changes: while locked, the map goes with it
+function keepCentred() {
+    if (centreLocked && userPosition) map.setView(userPosition, map.getZoom());
+}
+
+const LockControl = L.Control.extend({
+    options: { position: "topleft" },
+    onAdd() {
+        const bar = L.DomUtil.create("div", "leaflet-bar leaflet-control");
+        lockLink = L.DomUtil.create("a", "", bar);
+        lockLink.href = "#";
+        lockLink.setAttribute("role", "button");
+        lockLink.style.display = "flex";
+        lockLink.style.alignItems = "center";
+        lockLink.style.justifyContent = "center";
+        updateLockButton();
+        L.DomEvent.disableClickPropagation(bar);
+        L.DomEvent.on(lockLink, "click", (event) => {
+            L.DomEvent.preventDefault(event);
+            setCentreLock(!centreLocked);
+        });
+        return bar;
+    },
+});
+new LockControl().addTo(map);
+map.on("dragstart", () => {
+    if (centreLocked) setCentreLock(false); // you took hold of the map
+});
+map.on("moveend", () => {
+    if (!centreLocked || !userPosition) return;
+    // After any move that wasn't the lock's own (a pinch, the wheel, a filter that fits the map to
+    // its stations) your position is no longer in the middle: unlock
+    if (map.latLngToContainerPoint(userPosition).distanceTo(map.getSize().divideBy(2)) > 6) setCentreLock(false);
+});
 
 let lastRoseAngle = null;
 let lastCompassLabel = "";
@@ -1460,21 +1535,41 @@ function layoutBubbles(ctx, nearestSpots, from, canvasSize) {
 }
 
 // A line of round dots with a pale halo, so it reads on streets and satellite imagery alike
-function strokeDottedLine(ctx, x0, y0, x1, y1, colour) {
+// The colours of a node's stations, as in the legend and on its marker: one for each type present
+function nodeColours(stations) {
+    const colours = [];
+    stations.forEach((station) => {
+        const colour = stationColour(station);
+        if (!colours.includes(colour)) colours.push(colour);
+    });
+    return colours;
+}
+
+// A line of round dots with a pale halo, so it reads on streets and satellite imagery alike. The dots are the
+// node's key colour. A node with several types (a merged marker) has dots that take turns in each colour.
+function strokeDottedLine(ctx, x0, y0, x1, y1, colours) {
+    const spacing = 10;
+    const trace = () => {
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+    };
     ctx.lineCap = "round";
-    ctx.setLineDash([0.01, 10]); // zero-length dashes with round caps are dots
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
+    ctx.setLineDash([0.01, spacing]); // zero-length dashes with round caps are dots
+    trace();
     ctx.lineWidth = 7;
     ctx.strokeStyle = "rgba(255,255,255,0.85)";
     ctx.stroke();
-    const gradient = ctx.createLinearGradient(x0, y0, x1, y1);
-    gradient.addColorStop(0, USER_COLOUR);
-    gradient.addColorStop(1, colour);
     ctx.lineWidth = 4;
-    ctx.strokeStyle = gradient;
-    ctx.stroke();
+    colours.forEach((colour, index) => {
+        // each colour draws every n-th dot, starting one place further along
+        ctx.setLineDash([0.01, spacing * colours.length]);
+        ctx.lineDashOffset = -index * spacing;
+        ctx.strokeStyle = colour;
+        trace();
+        ctx.stroke();
+    });
+    ctx.lineDashOffset = 0;
     ctx.setLineDash([]);
 }
 
@@ -1548,7 +1643,7 @@ function paintOverlays(ctx, size, ratio) {
     if (userPoint && settings.showLines) {
         if (labelled) {
             nearestSpots.forEach(({ stations, point: end }) =>
-                strokeDottedLine(ctx, userPoint.x, userPoint.y, end.x, end.y, stationColour(stations[0]))
+                strokeDottedLine(ctx, userPoint.x, userPoint.y, end.x, end.y, nodeColours(stations))
             );
         } else {
             // Hundreds of lines: thin solid lines, one stroke per colour
@@ -1652,6 +1747,7 @@ map.on("popupopen popupclose", requestStationRepaint);
 map.on("click", (event) => {
     const tap = map.latLngToContainerPoint(event.latlng);
     const reach = L.Browser.touch ? 20 : 12;
+    if (contextMenuPopup && contextMenuPopup.isOpen() && Date.now() - contextMenuOpenedAt > 600) map.closePopup(contextMenuPopup);
     // A tap on a bubble opens the node it belongs to (the section of a joined bubble that was tapped)
     const bubble = lastBubbles.find(
         (b) => Math.abs(tap.x - b.box.x) <= b.box.width / 2 + 3 && Math.abs(tap.y - b.box.y) <= b.box.height / 2 + 3
@@ -1816,10 +1912,9 @@ function rememberLocation(label, query) {
 }
 
 function stopGps() {
-    if (geolocationWatchId != null) {
-        navigator.geolocation.clearWatch(geolocationWatchId);
-        geolocationWatchId = null;
-    }
+    gpsRunId++;
+    clearTimeout(gpsTimer);
+    gpsTimer = null;
 }
 
 function useCandidate(index) {
@@ -1934,6 +2029,278 @@ async function geocode(query) {
     return [localSearch(query), "local"];
 }
 
+// ---------------------------------------------------------------------------
+// Coordinates: typed in instead of an address, and shown instead of an address
+// ---------------------------------------------------------------------------
+
+const formatCoordinates = (lat, lon) => `${lat.toFixed(5)}, ${lon.toFixed(5)}`; // about 1 m
+
+// Reads a position written as coordinates, in any of these forms:
+//   -33.8688, 151.2093      -33.8688 151.2093      151.2093, -33.8688 (longitude first is spotted)
+//   33.8688 S, 151.2093 E   S33.8688 E151.2093     33°52'07.7"S 151°12'33.5"E
+// Returns [lat, lon], or null when the text isn't coordinates (so it can be searched as an address).
+function parseCoordinates(text) {
+    const source = text.trim().replace(/[\u2212\u2013]/g, "-"); // typographic minus signs
+    const inRange = (lat, lon) => (Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? [lat, lon] : null);
+    const signed = (value, letter) => (letter === "S" || letter === "W" ? -value : value);
+    const fromLetters = (first, second) => {
+        // one value must be N/S and the other E/W, in either order
+        const bearings = [first, second];
+        const lat = bearings.find((b) => b.letter === "N" || b.letter === "S");
+        const lon = bearings.find((b) => b.letter === "E" || b.letter === "W");
+        return lat && lon ? inRange(signed(lat.value, lat.letter), signed(lon.value, lon.letter)) : null;
+    };
+
+    // 1. Two plain numbers
+    let match = /^([+-]?\d{1,3}(?:\.\d+)?)\s*(?:,|;|\s)\s*([+-]?\d{1,3}(?:\.\d+)?)$/.exec(source);
+    if (match) {
+        let [a, b] = [+match[1], +match[2]];
+        if (Math.abs(a) > 90 && Math.abs(b) <= 90) [a, b] = [b, a]; // longitude first
+        return inRange(a, b);
+    }
+
+    // 2. Decimal degrees with N, S, E or W, either before or after each number
+    if (/^[\d.\s,;NSEW\u00b0]+$/i.test(source)) {
+        const tokens = source.toUpperCase().match(/[NSEW]|\d+(?:\.\d+)?/g) || [];
+        const isLetter = (token) => /^[NSEW]$/.test(token);
+        if (tokens.length === 4 && isLetter(tokens[0]) && !isLetter(tokens[1]) && isLetter(tokens[2]) && !isLetter(tokens[3])) {
+            return fromLetters({ letter: tokens[0], value: +tokens[1] }, { letter: tokens[2], value: +tokens[3] }); // S33.9 E151.2
+        }
+        if (tokens.length === 4 && !isLetter(tokens[0]) && isLetter(tokens[1]) && !isLetter(tokens[2]) && isLetter(tokens[3])) {
+            return fromLetters({ letter: tokens[1], value: +tokens[0] }, { letter: tokens[3], value: +tokens[2] }); // 33.9S 151.2E
+        }
+    }
+
+    // 3. Degrees, minutes and seconds
+    const part = String.raw`(\d{1,3})\s*\u00b0\s*(?:(\d{1,2})\s*['\u2032]\s*)?(?:(\d{1,2}(?:\.\d+)?)\s*["\u2033]\s*)?([NSEW])`;
+    match = new RegExp("^" + part + "\\s*[,;]?\\s*" + part + "$", "i").exec(source);
+    if (match) {
+        const toDecimal = (d, m, s) => +d + (+m || 0) / 60 + (+s || 0) / 3600;
+        return fromLetters(
+            { letter: match[4].toUpperCase(), value: toDecimal(match[1], match[2], match[3]) },
+            { letter: match[8].toUpperCase(), value: toDecimal(match[5], match[6], match[7]) }
+        );
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Showing your position as an address (a reverse lookup), or as coordinates, whichever you chose
+// in Settings. Used by Find me, Live and "Set as my location".
+// ---------------------------------------------------------------------------
+
+const REVERSE_MIN_SECONDS = 10; // while Live is on, look the address up at most this often
+const REVERSE_KEEP_METRES = 50; // not moved this far since the last lookup: keep that address
+let lastReverse = { at: 0, position: null, text: "" };
+let positionTextRequest = 0;
+
+// A street address for a position, or "" when it can't be found (offline, or nothing there)
+async function reverseGeocode(lat, lon) {
+    try {
+        const response = await fetch(`https://photon.komoot.io/reverse?lat=${lat}&lon=${lon}&lang=en`);
+        if (response.ok) {
+            const p = ((await response.json()).features || [])[0]?.properties;
+            if (p) {
+                const street = [p.housenumber, p.street].filter(Boolean).join(" ");
+                const parts = [p.name && p.name !== p.street ? p.name : "", street, p.city || p.district || p.county, p.state, p.postcode].filter(Boolean);
+                const text = [...new Set(parts)].join(", ");
+                if (text) return text;
+            }
+        }
+    } catch (error) { /* try the next service */ }
+    try {
+        const response = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}`);
+        if (response.ok) {
+            const name = (await response.json()).display_name;
+            if (name) return name.split(",").slice(0, 4).join(",").trim();
+        }
+    } catch (error) { /* fall back to coordinates */ }
+    return "";
+}
+
+// The text to show for a position: coordinates, or an address (falling back to coordinates when
+// the lookup fails). options.force skips the "don't look up too often" rules.
+async function describePosition(lat, lon, options = {}) {
+    const coordinates = formatCoordinates(lat, lon);
+    if (settings.locationFormat !== "address") return coordinates;
+    const now = Date.now();
+    const last = lastReverse;
+    if (!options.force && last.position && last.text) {
+        const movedMetres = distanceKm(last.position, [lat, lon]) * 1000;
+        if (movedMetres < REVERSE_KEEP_METRES || now - last.at < REVERSE_MIN_SECONDS * 1000) return last.text;
+    }
+    const address = await reverseGeocode(lat, lon);
+    lastReverse = { at: now, position: [lat, lon], text: address || coordinates };
+    return lastReverse.text;
+}
+
+// Puts that text in the address box and saves it with the location
+async function showPositionText(lat, lon, options = {}) {
+    const request = ++positionTextRequest;
+    const text = await describePosition(lat, lon, options);
+    if (request !== positionTextRequest) return text; // a newer position has replaced this one
+    el("aq").value = text;
+    if (settings.location) {
+        settings.location.query = text;
+        saveSettings();
+    }
+    return text;
+}
+
+// ---------------------------------------------------------------------------
+// Press and hold (or right-click) the map: a menu to set that point as your location
+// ---------------------------------------------------------------------------
+
+let contextMenuPopup = null;
+let contextMenuPoint = null;
+let contextMenuOpenedAt = 0;
+
+function openContextMenu(latlng) {
+    const now = Date.now();
+    if (now - contextMenuOpenedAt < 800) return; // a long press can report twice
+    contextMenuOpenedAt = now;
+    contextMenuPoint = [latlng.lat, latlng.lng];
+    const live = settings.liveGps;
+
+    // The menu is a ready-made element with its own click handling. (Waiting for the map's "popupopen"
+    // event to find it doesn't work: that fires before this function knows which popup is the menu.)
+    const menu = document.createElement("div");
+    menu.className = "ctx";
+    menu.innerHTML =
+        `<div class="ctx-coords">${formatCoordinates(latlng.lat, latlng.lng)}</div>` +
+        `<button type="button" class="ctx-btn ctx-primary" data-ctx="set"${live ? " disabled" : ""}>Set as my location</button>` +
+        (live ? '<p class="ctx-note">Turn Live off to set a location by hand.</p>' : "") +
+        '<button type="button" class="ctx-btn" data-ctx="copy">Copy coordinates</button>';
+    const [lat, lon] = contextMenuPoint;
+    menu.addEventListener("click", async (click) => {
+        const button = click.target.closest("[data-ctx]");
+        if (!button || button.disabled) return;
+        if (button.dataset.ctx === "set") {
+            map.closePopup();
+            setLocationFromMap(lat, lon);
+        } else {
+            const copied = await copyText(formatCoordinates(lat, lon));
+            button.textContent = copied ? "Copied" : "Couldn’t copy";
+        }
+    });
+
+    contextMenuPopup = L.popup({ closeOnClick: false, className: "ctx-menu", maxWidth: 280 }).setLatLng(latlng).setContent(menu);
+    contextMenuPopup.openOn(map);
+}
+
+// Make the chosen point your location: the address box shows it as coordinates or an address
+async function setLocationFromMap(lat, lon) {
+    if (settings.liveGps) return;
+    stopGps();
+    locationCandidates = [];
+    renderAlternatives();
+    setUserPosition([lat, lon], "Chosen on the map", 0);
+    keepCentred();
+    const coordinates = formatCoordinates(lat, lon);
+    rememberLocation(coordinates, coordinates);
+    statusMessage = `Showing stations near ${coordinates}.`;
+    drawStations(false);
+    updateNearest();
+    const text = await showPositionText(lat, lon, { force: true });
+    if (settings.location && userPosition && userPosition[0] === lat && userPosition[1] === lon) {
+        settings.location.label = text;
+        saveSettings();
+        statusMessage = `Showing stations near ${text}.`;
+        drawStations(false);
+    }
+}
+
+async function copyText(text) {
+    try {
+        await navigator.clipboard.writeText(text);
+        return true;
+    } catch (error) {
+        const box = document.createElement("textarea"); // older browsers, or no permission for the clipboard
+        box.value = text;
+        document.body.appendChild(box);
+        box.select();
+        const done = document.execCommand("copy");
+        box.remove();
+        return done;
+    }
+}
+
+function wireLocationTools() {
+    map.on("contextmenu", (event) => openContextMenu(event.latlng));
+}
+
+// ---------------------------------------------------------------------------
+// The Settings section: your antenna height, how your location is shown, how often Live updates
+// ---------------------------------------------------------------------------
+
+const MIN_LIVE_SECONDS = 1;
+const MAX_LIVE_SECONDS = 300; // 5 minutes
+
+function formatInterval(seconds) {
+    if (seconds < 60) return `${seconds} second${seconds === 1 ? "" : "s"}`;
+    const minutes = Math.floor(seconds / 60);
+    const rest = seconds % 60;
+    return rest ? `${minutes} min ${rest} s` : `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+// The slider is logarithmic so the short intervals aren't squashed: 0 is 1 second, 100 is 5 minutes
+const sliderToSeconds = (position) => Math.round(MAX_LIVE_SECONDS ** (position / 100));
+const secondsToSlider = (seconds) => Math.round((100 * Math.log(seconds)) / Math.log(MAX_LIVE_SECONDS));
+// Keeps a typed interval between 1 second and 5 minutes. A blank or unreadable box keeps the current value.
+function clampInterval(seconds) {
+    const number = Math.round(Number(seconds));
+    if (String(seconds).trim() === "" || !Number.isFinite(number)) return settings.liveIntervalSeconds;
+    return Math.min(MAX_LIVE_SECONDS, Math.max(MIN_LIVE_SECONDS, number));
+}
+
+function applySettingsPanel() {
+    if (!el("setAntenna")) return; // this page has no Settings section
+    el("setAntenna").value = settings.losYourHeight;
+    document.querySelectorAll('input[name="locFormat"]').forEach((radio) => (radio.checked = radio.value === settings.locationFormat));
+    el("setInterval").value = settings.liveIntervalSeconds;
+    el("setIntervalRange").value = secondsToSlider(settings.liveIntervalSeconds);
+    el("setIntervalNote").textContent = `Live checks your position every ${formatInterval(settings.liveIntervalSeconds)}. Longer uses less battery.`;
+}
+
+// Live is on: start it again so a new interval takes effect straight away
+function restartLive() {
+    if (settings.liveGps) startGps({ resume: !!userPosition, keepAlternatives: true });
+}
+
+function setLiveInterval(seconds, restart) {
+    settings.liveIntervalSeconds = clampInterval(seconds);
+    saveSettings();
+    applySettingsPanel();
+    if (restart) restartLive();
+}
+
+function wireSettingsPanel() {
+    if (!el("setAntenna")) return;
+    // Your antenna height: the same setting as the box in the line of sight chart
+    el("setAntenna").addEventListener("input", () => {
+        const height = Math.max(0, Math.min(100, parseFloat(el("setAntenna").value) || 0));
+        settings.losYourHeight = height;
+        saveSettings();
+        el("losYourHeight").value = height;
+        if (el("losDialog").open) renderLineOfSight();
+    });
+    document.querySelectorAll('input[name="locFormat"]').forEach((radio) =>
+        radio.addEventListener("change", () => {
+            settings.locationFormat = radio.value;
+            saveSettings();
+            if (userPosition) showPositionText(userPosition[0], userPosition[1], { force: true }); // show it the new way now
+        })
+    );
+    el("setInterval").addEventListener("change", () => setLiveInterval(el("setInterval").value, true));
+    el("setIntervalRange").addEventListener("input", () => {
+        // while dragging: show the value, but don't restart Live until the slider is let go
+        settings.liveIntervalSeconds = sliderToSeconds(el("setIntervalRange").value);
+        el("setInterval").value = settings.liveIntervalSeconds;
+        el("setIntervalNote").textContent = `Live checks your position every ${formatInterval(settings.liveIntervalSeconds)}. Longer uses less battery.`;
+    });
+    el("setIntervalRange").addEventListener("change", () => setLiveInterval(sliderToSeconds(el("setIntervalRange").value), true));
+}
+
 // Show the best match, with the other matches tucked into a collapsed section
 function renderAlternatives() {
     if (!locationCandidates.length) {
@@ -1954,6 +2321,7 @@ function renderAlternatives() {
 
 function clearUserPosition() {
     stopGps();
+    if (centreLocked) setCentreLock(false); // nothing left to lock to
     userPosition = null;
     userAccuracy = 0;
     statusMessage = "";
@@ -1986,7 +2354,9 @@ function applyFix(position) {
         return;
     }
     lastFix = here;
+    const firstFixPendingBeforeThisFix = firstFixPending;
     setUserPosition(here, "You are here", position.coords.accuracy);
+    keepCentred();
     if (firstFixPending || movedMetres > SAVE_MIN_MOVE_METRES) rememberLocation("Your location", "");
     if (firstFixPending) {
         map.setView(userPosition, 9); // only the first fix moves the map; use the recentre button after that
@@ -1994,6 +2364,7 @@ function applyFix(position) {
     }
     drawStations(false);
     updateNearest();
+    showPositionText(here[0], here[1], { force: firstFixPendingBeforeThisFix });
 }
 
 function handleGpsError(error) {
@@ -2008,6 +2379,30 @@ function handleGpsError(error) {
             ? "Location permission was denied. Allow location for this page, or enter a suburb above."
             : "Couldn’t get your location. Check GPS or signal, or enter a suburb above.";
     drawStations(false);
+}
+
+// Live: ask for a position, wait out the rest of the chosen interval, ask again. (A browser's own
+// "watch" reports as often as it likes, so asking on a timer is how the interval is honoured.)
+function pollGps(runId) {
+    const startedAt = Date.now();
+    const scheduleNext = () => {
+        if (!settings.liveGps || runId !== gpsRunId) return;
+        const wait = Math.max(0, settings.liveIntervalSeconds * 1000 - (Date.now() - startedAt));
+        gpsTimer = setTimeout(() => pollGps(runId), wait);
+    };
+    navigator.geolocation.getCurrentPosition(
+        (position) => {
+            if (runId !== gpsRunId) return; // Live was stopped or restarted meanwhile
+            applyFix(position);
+            scheduleNext();
+        },
+        (error) => {
+            if (runId !== gpsRunId) return;
+            handleGpsError(error); // a permission refusal turns Live off, which stops the next poll
+            scheduleNext();
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 }
+    );
 }
 
 // options.resume: carry on from the position already on screen (no "finding" message, no recentre)
@@ -2033,11 +2428,7 @@ function startGps(options = {}) {
     }
 
     if (settings.liveGps) {
-        geolocationWatchId = navigator.geolocation.watchPosition(applyFix, handleGpsError, {
-            enableHighAccuracy: true,
-            maximumAge: 2000,
-            timeout: 30000,
-        });
+        pollGps(gpsRunId);
     } else {
         navigator.geolocation.getCurrentPosition(applyFix, handleGpsError, {
             enableHighAccuracy: true,
@@ -2088,6 +2479,15 @@ async function handleAddressSearch(event) {
     const query = el("aq").value.trim();
     if (!query) return;
     stopGps();
+    const typedCoordinates = parseCoordinates(query);
+    if (typedCoordinates) {
+        // Coordinates instead of an address: no lookup needed
+        locationCandidates = [{ lat: typedCoordinates[0], lon: typedCoordinates[1], display_name: formatCoordinates(typedCoordinates[0], typedCoordinates[1]) }];
+        candidateSource = "coordinates";
+        useCandidate(0);
+        renderAlternatives();
+        return;
+    }
     statusMessage = "Searching…";
     locationCandidates = [];
     renderAlternatives();
@@ -2564,6 +2964,7 @@ function wireLineOfSight() {
     ["losYourHeight", "losStationHeight", "losCurve"].forEach((id) =>
         el(id).addEventListener("input", () => {
             settings.losYourHeight = Math.max(0, parseFloat(el("losYourHeight").value) || 0);
+            if (el("setAntenna")) el("setAntenna").value = settings.losYourHeight; // the same setting, shown in Settings too
             settings.losCurve = el("losCurve").checked;
             saveSettings();
             renderLineOfSight();
@@ -2589,6 +2990,7 @@ function wireLineOfSight() {
 // ---------------------------------------------------------------------------
 
 function applySettingsToControls() {
+    applySettingsPanel();
     el("q").value = settings.filterText;
     updateLiveControls();
     el("olines").checked = settings.showLines;
@@ -2632,7 +3034,9 @@ async function init() {
     el("datasource").textContent = "Station data loaded from the " + loaded.source + ".";
 
     wireEvents();
+    wireLocationTools(); // the press-and-hold menu, wired early so nothing later can stop it
     wireLineOfSight();
+    wireSettingsPanel();
 
     // Restore the last search location and map view
     const hadSavedView = !!settings.view;

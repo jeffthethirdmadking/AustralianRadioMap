@@ -14,6 +14,11 @@ It is a static site: plain HTML, CSS and JavaScript with no build step and no se
 - **Collapsible lists:** the nearest list and a distance bar chart sit under the map, collapsed by default.
 - **Map rotation and compass:** rotate the map with the compass buttons, a two-finger twist on a phone, or Shift + drag on a computer. A compass rose shows north, and a toggle switches between **North locked** and **Following compass** (turns the map with your phone's heading).
 - **Popups:** site details, power, antenna height, polarisation, licence, distance from you and a Google Maps directions link.
+- **Coordinates or addresses:** the box takes a suburb or address, or a position as coordinates (`-33.8688, 151.2093`, `33.8688 S, 151.2093 E` or `33°52'07.7"S 151°12'33.5"E`).
+- **Set your location by hand:** press and hold (or right-click) anywhere on the map for a menu with *Set as my location* and *Copy coordinates*.
+- **Settings:** a collapsed Settings section holds your antenna height (shared with the line of sight chart), whether your location is shown as coordinates or an address (used by Find me, Live and the map menu), and how often Live updates, from 1 second to 5 minutes.
+- **Lock to my position:** the padlock button under the zoom buttons keeps the map centred on you, following you as Live updates. Moving the map by hand (dragging, pinching or the mouse wheel) unlocks it again.
+- **Zoom in closer:** you can zoom past the point where the map tiles stop getting sharper, to place a point precisely.
 - **Line of sight:** once you have a position, each station's popup has a *Line of sight from you* button. It draws a chart of the ground between you and that station, with the earth's curve, the first Fresnel zone and a straight line between the two antennas, and says whether the path is clear, marginal or blocked. You can change both antenna heights.
 - **Remembers your settings:** radio type, state, channel, filter text, map style, line options, last location and map view are saved in your browser, so it reopens where you left off.
 - **Four map styles:** Esri Streets, CARTO, Esri Satellite and OpenStreetMap.

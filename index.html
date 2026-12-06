@@ -21,7 +21,7 @@
             <h1>Australian radio stations</h1>
             <p class="sub">
                 Street map from OpenStreetMap. Choose a radio type, then enter a suburb or address, or tap &ldquo;Find
-                me&rdquo; to use your device&rsquo;s location. Your choices are remembered for next time.
+                me&rdquo; to use your device&rsquo;s location. Press and hold (or right-click) the map to set a point as your location. Your choices are remembered for next time.
             </p>
             <div class="controls">
                 <div class="states" id="types" role="group" aria-label="Radio type"></div>
@@ -30,8 +30,8 @@
                     <input
                         id="aq"
                         type="search"
-                        placeholder="Suburb or address"
-                        aria-label="Suburb or address"
+                        placeholder="Suburb, address or lat, lon"
+                        aria-label="Suburb, address or latitude and longitude"
                         autocomplete="off"
                     />
                     <div class="buttons">
@@ -48,18 +48,18 @@
                     <option value="">All channels</option>
                 </select>
             </div>
-            <div class="opts" id="opts" hidden role="group" aria-label="Line options">
-                <span class="opts-title">Lines</span>
+            <div class="opts" id="opts" hidden role="group" aria-label="Marker options">
+                <span class="opts-title">Markers</span>
                 <label class="chip"><input type="checkbox" id="olines" checked /><span>Draw lines</span></label>
                 <label class="chip"><input type="checkbox" id="olabels" checked /><span>Distance labels</span></label>
                 <label class="chip"><input type="checkbox" id="ochan" checked /><span>RX / TX labels</span></label>
                 <label class="pick">
-                    <span>To nearest</span>
+                    <span>Nearest</span>
                     <select id="ncount">
-                        <option value="3">3</option>
-                        <option value="5" selected>5</option>
-                        <option value="10">10</option>
-                        <option value="all">All shown</option>
+                        <option value="3">3 markers</option>
+                        <option value="5" selected>5 markers</option>
+                        <option value="10">10 markers</option>
+                        <option value="all">All visible nodes</option>
                     </select>
                 </label>
             </div>
@@ -70,6 +70,30 @@
             <details class="box" id="nearBox" hidden>
                 <summary id="nearSummary">Nearest to you</summary>
                 <div class="near" id="near"></div>
+            </details>
+            <details class="box" id="settingsBox">
+                <summary>Settings</summary>
+                <div class="settings-body">
+                    <div class="setting">
+                        <label for="setAntenna">Your antenna height (m)</label>
+                        <input id="setAntenna" type="number" min="0" max="100" step="0.5" inputmode="decimal" />
+                        <p class="setting-note">Used for line of sight. It's the same box as in the chart, so changing either changes both.</p>
+                    </div>
+                    <div class="setting">
+                        <span class="setting-label" id="locFormatLabel">Show my location as</span>
+                        <div class="segmented" role="radiogroup" aria-labelledby="locFormatLabel">
+                            <label><input type="radio" name="locFormat" value="coordinates" /><span>Coordinates</span></label>
+                            <label><input type="radio" name="locFormat" value="address" /><span>Address</span></label>
+                        </div>
+                        <p class="setting-note">Used by Find me, Live and &ldquo;Set as my location&rdquo;. Addresses need an internet connection.</p>
+                    </div>
+                    <div class="setting">
+                        <label for="setInterval">Live update every (seconds)</label>
+                        <input id="setInterval" type="number" min="1" max="300" step="1" inputmode="numeric" />
+                        <input id="setIntervalRange" type="range" min="0" max="100" step="1" aria-label="Live update interval" />
+                        <p class="setting-note" id="setIntervalNote"></p>
+                    </div>
+                </div>
             </details>
             <p class="note">
                 Licensed entries from the ACMA register, not live status. Distances are straight-line. For UHF CB, RX

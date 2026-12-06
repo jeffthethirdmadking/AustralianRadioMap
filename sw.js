@@ -8,7 +8,7 @@
 //
 // Change VERSION to throw away everything cached by an older copy of this file.
 
-const VERSION = "v1";
+const VERSION = "v2";
 const SHELL_CACHE = `au-radio-map-shell-${VERSION}`;
 const RUNTIME_CACHE = `au-radio-map-runtime-${VERSION}`;
 
